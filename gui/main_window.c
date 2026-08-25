@@ -168,6 +168,7 @@ typedef struct {
     GtkWidget *stop_btn;
     GtkWidget *status_lbl;
     guint      cyclic_id;
+    char       comment[128];                   /* .xmt comment, round-tripped */
 } tx_panel_row_t;
 
 static struct {
@@ -197,6 +198,10 @@ static void txp_start_cyclic(GtkWidget *w, gpointer d);
 static void txp_stop_cyclic(GtkWidget *w, gpointer d);
 static void txp_dlc_changed(GtkSpinButton *btn, gpointer d);
 static void txp_rtr_toggled(GtkToggleButton *btn, gpointer d);
+static int  txp_write_xmt(const char *path);
+static int  txp_read_xmt(const char *path, char *err, size_t errsz);
+static void txp_save_list(GtkWidget *w, gpointer d);
+static void txp_load_list(GtkWidget *w, gpointer d);
 
 /* ------------------------------------------------------------------ */
 /* Toolbar / menu callbacks                                             */
@@ -926,6 +931,7 @@ static void txp_clear_row(tx_panel_row_t *row)
         if (row->data_entry[i])
             gtk_entry_set_text(GTK_ENTRY(row->data_entry[i]), "00");
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(row->interval_spin), 100);
+    row->comment[0] = '\0';
     txp_stop_cyclic_row(row, "Cleared");
 }
 
@@ -1017,7 +1023,9 @@ static void txp_add_row(void)
             gtk_widget_set_no_show_all(wrap, TRUE);
     }
 
-    GtkAdjustment *int_adj = gtk_adjustment_new(100, 1, 60000, 10, 100, 0);
+    /* Lower bound 0 means "manual" (send only via the Send button), matching
+     * PCAN-View's cycle-time 0 so .xmt files round-trip without loss. */
+    GtkAdjustment *int_adj = gtk_adjustment_new(100, 0, 60000, 10, 100, 0);
     row->interval_spin = gtk_spin_button_new(int_adj, 10, 0);
     gtk_grid_attach(grid, row->interval_spin, TXG_COL_INTERVAL, grid_row, 1, 1);
 
@@ -1288,12 +1296,15 @@ static void txp_start_cyclic(GtkWidget *w, gpointer d)
     if (!txp_build_frame(row, &frame))
         return;
 
-    guint ms = (guint)gtk_spin_button_get_value_as_int(
-                   GTK_SPIN_BUTTON(row->interval_spin));
-    if (ms < 1)
-        ms = 100;
+    int ms = gtk_spin_button_get_value_as_int(
+                 GTK_SPIN_BUTTON(row->interval_spin));
+    if (ms < 1) {
+        /* Cycle 0 = manual: cyclic TX needs a positive period. */
+        txp_set_error(row, "Set a cycle time > 0");
+        return;
+    }
 
-    row->cyclic_id = g_timeout_add(ms, txp_cyclic_tick,
+    row->cyclic_id = g_timeout_add((guint)ms, txp_cyclic_tick,
                                    GINT_TO_POINTER(row_index));
     gtk_widget_set_sensitive(row->start_btn, FALSE);
     gtk_widget_set_sensitive(row->stop_btn, TRUE);
@@ -1327,6 +1338,339 @@ static void txp_rtr_toggled(GtkToggleButton *btn, gpointer d)
 {
     (void)btn;
     txp_update_data_fields(txp_row_from_data(d));
+}
+
+/* ------------------------------------------------------------------ */
+/* Transmit list persistence (.xmt, PCAN-View compatible)               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * @brief Write the current transmit list to a PCAN-View `.xmt` file.
+ *
+ * The format mirrors PCAN-View so lists round-trip with the Windows tool:
+ * one line per message, `ID  cycle  dlc  type  b0h b1h … ; comment`.
+ * Standard IDs are written with three hex digits, extended IDs with eight
+ * (their width is how PCAN-View — and @ref txp_read_xmt — tell the two apart).
+ * The frame-type column is `R` for a remote frame, otherwise `D`.
+ *
+ * @param path Destination file. @return 0 on success, -1 on error.
+ */
+static int txp_write_xmt(const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+
+    fprintf(f, "; %s\n", path);
+    fprintf(f, ";   CAN messages saved by CANoScope\n;\n");
+    fprintf(f, "; Columns descriptions:\n; ~~~~~~~~~~~~~~~~~~~~~\n");
+    fprintf(f, "; +Message ID\n");
+    fprintf(f, "; |            +Cycle time in ms (0=manual)\n");
+    fprintf(f, "; |            |  +Data length\n");
+    fprintf(f, "; |            |  |  +Frame type\n");
+    fprintf(f, "; |            |  |  |  +Message data\n");
+    fprintf(f, "; |            |  |  |  |\n");
+
+    for (int r = 0; r < s_txp.count; r++) {
+        tx_panel_row_t *row = &s_txp.rows[r];
+
+        gboolean ext = gtk_toggle_button_get_active(
+            GTK_TOGGLE_BUTTON(row->ext_check));
+        gboolean rtr = gtk_toggle_button_get_active(
+            GTK_TOGGLE_BUTTON(row->rtr_check));
+
+        uint32_t id_max = ext ? TX_EXT_ID_MAX : TX_STD_ID_MAX;
+        uint32_t id = 0;
+        if (parse_hex_u32_strict(gtk_entry_get_text(GTK_ENTRY(row->id_entry)),
+                                 id_max, &id) != 0) {
+            fclose(f);
+            return -1;
+        }
+
+        int dlc = gtk_spin_button_get_value_as_int(
+            GTK_SPIN_BUTTON(row->dlc_spin));
+        int cycle = gtk_spin_button_get_value_as_int(
+            GTK_SPIN_BUTTON(row->interval_spin));
+
+        /* Column layout matches PCAN-View: ID left-aligned, cycle right-aligned
+         * ending at column 16, DLC at 19, frame type at 22, data from 24. */
+        char idstr[16];
+        snprintf(idstr, sizeof(idstr), ext ? "%08Xh" : "%03Xh", id);
+        fprintf(f, "%-4s%12d%3d  %c", idstr, cycle, dlc, rtr ? 'R' : 'D');
+
+        if (!rtr) {
+            for (int i = 0; i < dlc && i < TX_PANEL_DATA_COLS; i++) {
+                uint32_t b = 0;
+                parse_hex_u32_strict(
+                    gtk_entry_get_text(GTK_ENTRY(row->data_entry[i])),
+                    TX_BYTE_MAX, &b);
+                fprintf(f, " %02Xh", b);
+            }
+        }
+
+        if (row->comment[0] != '\0')
+            fprintf(f, " ; %s", row->comment);
+
+        fputc('\n', f);
+    }
+
+    fclose(f);
+    return 0;
+}
+
+/**
+ * @brief One message parsed out of a `.xmt` line.
+ */
+typedef struct {
+    uint32_t id;
+    gboolean ext;
+    gboolean rtr;
+    int      dlc;
+    int      cycle;
+    uint8_t  data[TX_PANEL_DATA_COLS];
+    char     comment[128];
+} xmt_entry_t;
+
+/**
+ * @brief Parse one non-comment `.xmt` line into an entry.
+ * @param line Text (may hold a trailing `; comment`). @param e Output.
+ * @return TRUE if the line yielded a message, FALSE if it was blank/comment.
+ */
+static gboolean txp_parse_xmt_line(char *line, xmt_entry_t *e)
+{
+    memset(e, 0, sizeof(*e));
+
+    /* Split off the trailing comment first so it can carry any characters. */
+    char *semi = strchr(line, ';');
+    if (semi) {
+        char *c = semi + 1;
+        while (*c == ' ' || *c == '\t')
+            c++;
+        snprintf(e->comment, sizeof(e->comment), "%s", c);
+        char *nl = strpbrk(e->comment, "\r\n");
+        if (nl)
+            *nl = '\0';
+        *semi = '\0';
+    }
+
+    char *tok = strtok(line, " \t\r\n");
+    if (!tok)
+        return FALSE;                 /* blank line */
+
+    /* Message ID: hex, optional trailing 'h'. Extended if written wider than
+     * three hex digits or if the value exceeds the 11-bit range. */
+    size_t hexlen = strspn(tok, "0123456789abcdefABCDEF");
+    char idbuf[16];
+    snprintf(idbuf, sizeof(idbuf), "%.*s", (int)hexlen, tok);
+    if (parse_hex_u32_strict(idbuf, TX_EXT_ID_MAX, &e->id) != 0)
+        return FALSE;
+    e->ext = (hexlen > 3 || e->id > TX_STD_ID_MAX);
+
+    tok = strtok(NULL, " \t\r\n");
+    e->cycle = tok ? atoi(tok) : 0;
+
+    tok = strtok(NULL, " \t\r\n");
+    e->dlc = tok ? atoi(tok) : 0;
+    if (e->dlc < 0)
+        e->dlc = 0;
+    if (e->dlc > TX_PANEL_DATA_COLS)
+        e->dlc = TX_PANEL_DATA_COLS;
+
+    tok = strtok(NULL, " \t\r\n");    /* frame type: R (remote) or D (data) */
+    e->rtr = tok && (tok[0] == 'R' || tok[0] == 'r');
+
+    for (int i = 0; i < e->dlc; i++) {
+        tok = strtok(NULL, " \t\r\n");
+        if (!tok)
+            break;
+        size_t blen = strspn(tok, "0123456789abcdefABCDEF");
+        char bbuf[8];
+        snprintf(bbuf, sizeof(bbuf), "%.*s", (int)blen, tok);
+        uint32_t b = 0;
+        if (parse_hex_u32_strict(bbuf, TX_BYTE_MAX, &b) == 0)
+            e->data[i] = (uint8_t)b;
+    }
+
+    return TRUE;
+}
+
+/**
+ * @brief Load a `.xmt` file, replacing the current transmit list.
+ * @param path File. @param err Error buffer. @param errsz Its size.
+ * @return Number of messages loaded, or -1 on error (message in @p err).
+ */
+static int txp_read_xmt(const char *path, char *err, size_t errsz)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        snprintf(err, errsz, "Cannot open %s", path);
+        return -1;
+    }
+
+    xmt_entry_t entries[TX_PANEL_MAX_ROWS];
+    int n = 0;
+    char line[512];
+    gboolean truncated = FALSE;
+
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == ';' || *p == '\0' || *p == '\r' || *p == '\n')
+            continue;                 /* comment or blank */
+
+        if (n >= TX_PANEL_MAX_ROWS) {
+            truncated = TRUE;
+            break;
+        }
+        if (txp_parse_xmt_line(p, &entries[n]))
+            n++;
+    }
+    fclose(f);
+
+    if (n == 0) {
+        snprintf(err, errsz, "No CAN messages found in %s", path);
+        return -1;
+    }
+
+    /* Replace the list: grow/shrink the panel to exactly n rows. */
+    txp_stop_all_cyclic();
+    while (s_txp.count > n)
+        txp_remove_last_row();
+    while (s_txp.count < n)
+        txp_add_row();
+
+    for (int i = 0; i < n; i++) {
+        tx_panel_row_t *row = &s_txp.rows[i];
+        xmt_entry_t *e = &entries[i];
+
+        char idtxt[16];
+        snprintf(idtxt, sizeof(idtxt), e->ext ? "%X" : "%03X", e->id);
+        gtk_entry_set_text(GTK_ENTRY(row->id_entry), idtxt);
+
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(row->ext_check), e->ext);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(row->rtr_check), e->rtr);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(row->dlc_spin), e->dlc);
+        /* Cycle 0 = manual (send via the Send button); the spin now accepts 0
+         * so the value round-trips exactly. */
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(row->interval_spin),
+                                  e->cycle);
+
+        for (int b = 0; b < TX_PANEL_DATA_COLS; b++) {
+            if (!row->data_entry[b])
+                continue;
+            char bt[4];
+            snprintf(bt, sizeof(bt), "%02X", b < e->dlc ? e->data[b] : 0);
+            gtk_entry_set_text(GTK_ENTRY(row->data_entry[b]), bt);
+        }
+
+        snprintf(row->comment, sizeof(row->comment), "%s", e->comment);
+        if (row->comment[0] != '\0')
+            txp_set_status(row, "gray", row->comment);
+
+        txp_update_data_fields(row);
+    }
+
+    gui_tx_panel_update_fd();
+    gtk_widget_show_all(s_txp.rows_box);
+
+    if (truncated)
+        snprintf(err, errsz,
+                 "Loaded first %d messages (panel limit); file had more.",
+                 TX_PANEL_MAX_ROWS);
+    else
+        err[0] = '\0';
+
+    return n;
+}
+
+/**
+ * @brief "Save List…" handler — write the transmit list to a chosen `.xmt`.
+ * @param w Widget. @param d Unused.
+ */
+static void txp_save_list(GtkWidget *w, gpointer d)
+{
+    (void)w;
+    (void)d;
+
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Save Transmit List", GTK_WINDOW(g_gui.window),
+        GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Save",   GTK_RESPONSE_ACCEPT,
+        NULL);
+
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+    gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
+    gtk_file_chooser_set_current_name(chooser, "transmit_list.xmt");
+
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "PCAN transmit lists (*.xmt)");
+    gtk_file_filter_add_pattern(filter, "*.xmt");
+    gtk_file_chooser_add_filter(chooser, filter);
+
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *path = gtk_file_chooser_get_filename(chooser);
+
+        /* Ensure a .xmt suffix if the user typed a bare name. */
+        char *final = path;
+        char *dot = strrchr(path, '.');
+        if (!dot || g_ascii_strcasecmp(dot, ".xmt") != 0)
+            final = g_strconcat(path, ".xmt", NULL);
+
+        if (txp_write_xmt(final) == 0)
+            gui_status_message("Saved %d transmit message(s) to %s",
+                               s_txp.count, final);
+        else
+            gui_show_error(g_gui.window, "Save Transmit List",
+                           "Could not write the file. Check that every row "
+                           "has a valid CAN-ID and data bytes.");
+
+        if (final != path)
+            g_free(final);
+        g_free(path);
+    }
+
+    gtk_widget_destroy(dialog);
+}
+
+/**
+ * @brief "Load List…" handler — replace the transmit list from a `.xmt`.
+ * @param w Widget. @param d Unused.
+ */
+static void txp_load_list(GtkWidget *w, gpointer d)
+{
+    (void)w;
+    (void)d;
+
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Load Transmit List", GTK_WINDOW(g_gui.window),
+        GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Open",   GTK_RESPONSE_ACCEPT,
+        NULL);
+
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "PCAN transmit lists (*.xmt)");
+    gtk_file_filter_add_pattern(filter, "*.xmt");
+    gtk_file_chooser_add_filter(chooser, filter);
+
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *path = gtk_file_chooser_get_filename(chooser);
+        char err[256] = "";
+        int n = txp_read_xmt(path, err, sizeof(err));
+        if (n < 0)
+            gui_show_error(g_gui.window, "Load Transmit List", err);
+        else if (err[0] != '\0')
+            gui_status_message("%s", err);
+        else
+            gui_status_message("Loaded %d transmit message(s) from %s",
+                               n, path);
+        g_free(path);
+    }
+
+    gtk_widget_destroy(dialog);
 }
 
 /**
@@ -1376,6 +1720,18 @@ static GtkWidget *create_transmit_panel(void)
     GtkWidget *remove_btn = gtk_button_new_with_label("Remove Last");
     g_signal_connect(remove_btn, "clicked", G_CALLBACK(txp_remove_last_row), NULL);
     gtk_box_pack_start(GTK_BOX(control_btn_box), remove_btn, FALSE, FALSE, 0);
+
+    GtkWidget *load_btn = gtk_button_new_with_label("Load List...");
+    gtk_widget_set_tooltip_text(load_btn,
+        "Load a transmit list from a PCAN-View .xmt file");
+    g_signal_connect(load_btn, "clicked", G_CALLBACK(txp_load_list), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), load_btn, FALSE, FALSE, 0);
+
+    GtkWidget *save_btn = gtk_button_new_with_label("Save List...");
+    gtk_widget_set_tooltip_text(save_btn,
+        "Save the transmit list to a PCAN-View .xmt file");
+    g_signal_connect(save_btn, "clicked", G_CALLBACK(txp_save_list), NULL);
+    gtk_box_pack_start(GTK_BOX(control_btn_box), save_btn, FALSE, FALSE, 0);
 
     GtkWidget *advanced_btn = gtk_button_new_with_label("Advanced TX...");
     g_signal_connect(advanced_btn, "clicked", G_CALLBACK(on_transmit), NULL);

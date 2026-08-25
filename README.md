@@ -175,15 +175,24 @@ Use this tab for live bus inspection and manual frame transmission.
 | RTR | Sends a remote request frame | The bus protocol expects a remote request |
 | DLC | Payload length; grows up to 64 bytes when CAN FD is enabled | Selecting how many data bytes are sent |
 | Data bytes | Hexadecimal payload bytes | Setting frame content |
-| Interval | Cycle period in milliseconds | Sending periodic traffic |
+| Cycle | Cycle period in milliseconds; 0 means manual (Send only) | Sending periodic traffic |
 | Send | Sends the row once | Testing one frame or triggering a one-shot command |
 | Start | Starts cyclic transmission for that row | Simulating a periodic ECU message |
 | Stop | Stops cyclic transmission for that row | Ending a periodic transmit task |
-| Status | Shows row state or error text | Checking whether a send or cyclic task succeeded |
+| Status | Shows row state, error text, or the loaded message comment | Checking whether a send or cyclic task succeeded |
 | Add Row | Adds another transmit row | You need several independent messages |
 | Remove Last | Removes the last transmit row | Cleaning up unused rows |
 | Clear Rows | Clears transmit rows back to the default state | Starting a new transmit setup |
+| Load List... | Loads a transmit list from a PCAN-View `.xmt` file | Reusing a saved set of messages |
+| Save List... | Saves the transmit list to a PCAN-View `.xmt` file | Keeping a message set for later or sharing it |
 | Advanced TX... | Opens the detailed transmit dialog | You want a larger form for one-shot or cyclic transmission |
+
+The transmit list is saved and loaded in the PCAN-View `.xmt` text format, so
+lists move between CANoScope and PCAN-View on Windows without conversion. Each
+line is `ID  cycle  DLC  type  data… ; comment`: standard IDs use three hex
+digits, extended IDs eight, the frame type is `D` (data) or `R` (remote), and
+the trailing comment is preserved (shown in the Status column after loading).
+Loading replaces the current list; up to 16 messages are held in the panel.
 
 #### Advanced Transmit Dialog
 
