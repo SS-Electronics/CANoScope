@@ -6,9 +6,11 @@
 # Clean:   make clean         → removes build/ entirely
 #
 # One-shot install (dependencies + compile + system install + desktop entry):
-#          sudo make install
+#          ./install.sh
+# Install an already prepared build (no OS package or CAN setup):
+#          make && sudo make install
 # Only install build/runtime dependencies:
-#          sudo make install-deps
+#          ./install.sh --deps-only
 # Remove an installed copy:
 #          sudo make uninstall
 
@@ -133,14 +135,12 @@ test-bit-analysis: $(BUILD_DIR)
 
 # Install system build/runtime dependencies (auto-detects apt/dnf/pacman).
 install-deps:
-	@echo "==> Installing dependencies (requires root)…"
-	@bash scripts/install_dependencies.sh
+	@bash ./install.sh --deps-only
 
-# Full end-user install: dependencies → compile → install binary + desktop entry
-# + icon.  Run as root:  sudo make install
-install: install-deps all install-files
-	-update-desktop-database $(DESTDIR)$(APPDIR) 2>/dev/null || true
-	-gtk-update-icon-cache -q -f -t $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null || true
+# Dependency-free install for developers; ./install.sh owns end-user setup.
+install: install-files
+	-update-desktop-database "$(DESTDIR)$(APPDIR)" 2>/dev/null || true
+	-gtk-update-icon-cache -q -f -t "$(DESTDIR)$(PREFIX)/share/icons/hicolor" 2>/dev/null || true
 	@echo ""
 	@echo "==> CANoScope installed successfully."
 	@echo "    Launch it from your application menu or run: canoscope"
@@ -150,16 +150,17 @@ install: install-deps all install-files
 # maintainer scripts/triggers handle caches at install time).
 install-files: $(TARGET)
 	@echo "==> Installing files to $(DESTDIR)$(PREFIX)…"
-	install -Dm755 $(TARGET)                  $(DESTDIR)$(BINDIR)/canoscope
-	install -Dm644 assets/taksys_logo.png     $(DESTDIR)$(SHAREDIR)/taksys_logo.png
-	install -Dm644 assets/demo.dbc            $(DESTDIR)$(SHAREDIR)/demo.dbc
-	install -Dm644 assets/canoscope.png       $(DESTDIR)$(ICONDIR)/canoscope.png
-	install -Dm644 assets/canoscope.desktop   $(DESTDIR)$(APPDIR)/canoscope.desktop
+	install -Dm755 $(TARGET)                  "$(DESTDIR)$(BINDIR)/canoscope"
+	install -Dm644 assets/taksys_logo.png     "$(DESTDIR)$(SHAREDIR)/taksys_logo.png"
+	install -Dm644 assets/demo.dbc            "$(DESTDIR)$(SHAREDIR)/demo.dbc"
+	install -Dm644 assets/canoscope.png       "$(DESTDIR)$(ICONDIR)/canoscope.png"
+	install -Dm644 assets/canoscope.desktop   "$(DESTDIR)$(APPDIR)/canoscope.desktop"
+	sed 's|^Exec=.*|Exec="$(BINDIR)/canoscope"|' assets/canoscope.desktop > "$(DESTDIR)$(APPDIR)/canoscope.desktop"
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/canoscope
-	rm -f $(DESTDIR)$(APPDIR)/canoscope.desktop
-	rm -f $(DESTDIR)$(ICONDIR)/canoscope.png
-	rm -rf $(DESTDIR)$(SHAREDIR)
-	-update-desktop-database $(DESTDIR)$(APPDIR) 2>/dev/null || true
+	rm -f "$(DESTDIR)$(BINDIR)/canoscope"
+	rm -f "$(DESTDIR)$(APPDIR)/canoscope.desktop"
+	rm -f "$(DESTDIR)$(ICONDIR)/canoscope.png"
+	rm -rf "$(DESTDIR)$(SHAREDIR)"
+	-update-desktop-database "$(DESTDIR)$(APPDIR)" 2>/dev/null || true
 	@echo "Uninstalled canoscope."

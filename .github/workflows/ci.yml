@@ -23,7 +23,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkgconf libgtk-3-dev libglib2.0-dev \
-            doxygen graphviz xvfb can-utils
+            doxygen graphviz xvfb can-utils bubblewrap desktop-file-utils shellcheck
+
+      - name: Check installer (isolated system operations)
+        run: |
+          bash -n install.sh scripts/install_peak_deps.sh
+          shellcheck -x install.sh scripts/install_peak_deps.sh
+          python3 tests/test_install.py
 
       - name: Build (release)
         run: make

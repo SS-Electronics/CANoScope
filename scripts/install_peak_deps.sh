@@ -1,369 +1,184 @@
 #!/usr/bin/env bash
-# install_peak_deps.sh - Install PEAK/PCAN Linux support for CANoScope.
-#
-# Default mode prepares the in-kernel SocketCAN PEAK drivers used by CANoScope.
-# Optional mode downloads and builds PEAK-System's PCAN-Linux package for
-# chardev/PCAN-Basic or netdev driver use.
-#
-# Usage:
-#   sudo ./scripts/install_peak_deps.sh
-#   sudo ./scripts/install_peak_deps.sh --with-pcan-driver --driver-mode netdev
-#   sudo ./scripts/install_peak_deps.sh --with-pcan-driver --driver-mode chardev --dkms
-
-set -euo pipefail
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
-
-info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
-
-PCAN_DRIVER_URL=${PCAN_DRIVER_URL:-https://www.peak-system.com/quick/PCAN-Linux-Driver}
-PEAK_SRC_PARENT=${PEAK_SRC_PARENT:-/usr/local/src}
-
-WITH_PCAN_DRIVER=0
-DRIVER_MODE=chardev
-USE_DKMS=0
-INSTALL_PACKAGES=1
-PERSIST_MODULES=1
-
-usage()
-{
-    cat <<EOF
-Usage: sudo $0 [OPTIONS]
-
-Prepare Linux support for PEAK-System PCAN hardware.
-
-Default behavior:
-  - install SocketCAN/CAN tooling and kernel headers
-  - load in-kernel PEAK SocketCAN modules: peak_usb, peak_pci, peak_pciefd
-  - persist those modules with /etc/modules-load.d/peak-can.conf
-
-Options:
-  --with-pcan-driver       Download/build PEAK's PCAN-Linux driver package.
-                           Use this only for PCAN-Basic/chardev, old kernels,
-                           or when mainline peak_* modules are insufficient.
-  --driver-mode MODE       PCAN package build mode: chardev or netdev.
-                           Default: chardev.
-  --chardev                Shortcut for --driver-mode chardev.
-  --netdev                 Shortcut for --driver-mode netdev.
-  --dkms                   Use the PCAN package install_with_dkms target.
-  --no-package-install     Skip OS package installation.
-  --no-persist             Do not create /etc/modules-load.d/peak-can.conf.
-  -h, --help               Show this help.
-
-Environment:
-  PCAN_DRIVER_URL          Override PEAK package URL.
-                           Default: $PCAN_DRIVER_URL
-  PEAK_SRC_PARENT          Source extraction parent directory.
-                           Default: $PEAK_SRC_PARENT
-EOF
-}
-
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-    --with-pcan-driver)
-        WITH_PCAN_DRIVER=1
-        ;;
-    --driver-mode)
-        [ "$#" -ge 2 ] || error "--driver-mode requires chardev or netdev"
-        DRIVER_MODE=$2
-        shift
-        ;;
-    --chardev)
-        DRIVER_MODE=chardev
-        ;;
-    --netdev)
-        DRIVER_MODE=netdev
-        ;;
-    --dkms)
-        USE_DKMS=1
-        ;;
-    --no-package-install)
-        INSTALL_PACKAGES=0
-        ;;
-    --no-persist)
-        PERSIST_MODULES=0
-        ;;
-    -h|--help)
-        usage
-        exit 0
-        ;;
-    *)
-        error "Unknown option: $1"
-        ;;
-    esac
-    shift
-done
-
-case "$DRIVER_MODE" in
-chardev|netdev) ;;
-*) error "--driver-mode must be chardev or netdev" ;;
-esac
-
-if [ "$EUID" -ne 0 ]; then
-    error "Please run as root: sudo $0"
+# PEAK implementation shared with install.sh. Keep the old command usable.
+# STAGE is consumed by the error trap in the sourcing installer.
+# shellcheck disable=SC2034
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    exec bash "$(cd -- "$(dirname -- "$0")/.." && pwd)/install.sh" --driver peak "$@"
 fi
 
-detect_pkg_mgr()
+peak_validate()
 {
-    if command -v apt-get >/dev/null 2>&1; then
-        PKG_MGR=apt-get
-    elif command -v dnf >/dev/null 2>&1; then
-        PKG_MGR=dnf
-    elif command -v pacman >/dev/null 2>&1; then
-        PKG_MGR=pacman
-    else
-        error "Unsupported package manager. Install build tools, curl, tar, kmod, iproute2, can-utils, and kernel headers manually."
+    PCAN_DRIVER_URL=${PCAN_DRIVER_URL:-https://www.peak-system.com/quick/PCAN-Linux-Driver}
+    PEAK_SRC_PARENT=${PEAK_SRC_PARENT:-/usr/local/src}
+    PCAN_DRIVER_SHA256=${PCAN_DRIVER_SHA256:-}
+    KERNEL_RELEASE=$(uname -r)
+    if (( WITH_PCAN_DRIVER )); then
+        [[ $PCAN_DRIVER_URL == https://* ]] || error 'PCAN_DRIVER_URL must use HTTPS.'
+        [[ -z $PCAN_DRIVER_SHA256 || $PCAN_DRIVER_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || error 'PCAN_DRIVER_SHA256 must contain 64 hexadecimal characters.'
+        [[ $PEAK_SRC_PARENT =~ ^/[a-zA-Z0-9_./+-]+$ ]] || error 'PEAK_SRC_PARENT must be an absolute path without spaces or shell metacharacters (vendor Makefile limitation).'
     fi
-    info "Package manager: $PKG_MGR"
 }
 
-require_cmd()
+peak_packages()
 {
-    command -v "$1" >/dev/null 2>&1 || error "Required command not found: $1"
-}
-
-install_optional_pkg()
-{
-    local pkg=$1
-    case "$PKG_MGR" in
-    apt-get)
-        apt-get install -y "$pkg" || warn "Could not install optional package: $pkg"
-        ;;
-    dnf)
-        dnf install -y "$pkg" || warn "Could not install optional package: $pkg"
-        ;;
-    pacman)
-        pacman -S --noconfirm --needed "$pkg" || warn "Could not install optional package: $pkg"
-        ;;
+    case $PKG_MGR in
+        apt-get)
+            PACKAGES=(can-utils iproute2 kmod)
+            if (( WITH_PCAN_DRIVER )); then
+                PACKAGES+=(build-essential ca-certificates curl tar pkg-config libpopt-dev libelf-dev "linux-headers-$KERNEL_RELEASE")
+            fi ;;
+        dnf)
+            PACKAGES=(can-utils iproute kmod)
+            if (( WITH_PCAN_DRIVER )); then
+                PACKAGES+=(gcc gcc-c++ make ca-certificates curl tar pkgconf-pkg-config popt-devel elfutils-libelf-devel "kernel-devel-$KERNEL_RELEASE")
+            fi ;;
+        pacman)
+            PACKAGES=(can-utils iproute2 kmod)
+            if (( WITH_PCAN_DRIVER )); then
+                local pkgbase
+                [[ -r /usr/lib/modules/$KERNEL_RELEASE/pkgbase ]] || error 'Cannot identify the Arch kernel package. Install its headers manually and use --skip-deps.'
+                read -r pkgbase < "/usr/lib/modules/$KERNEL_RELEASE/pkgbase"
+                [[ $pkgbase =~ ^[a-zA-Z0-9_-]+$ ]] || error 'Invalid Arch kernel package name.'
+                PACKAGES+=(base-devel ca-certificates curl tar popt libelf "$pkgbase-headers")
+            fi ;;
     esac
+    if (( USE_DKMS )); then PACKAGES+=(dkms); fi
 }
 
-install_packages()
+peak_summary()
 {
-    if [ "$INSTALL_PACKAGES" -eq 0 ]; then
-        info "Skipping OS package installation."
-        return
-    fi
-
-    info "Installing PEAK/SocketCAN build and runtime dependencies..."
-    case "$PKG_MGR" in
-    apt-get)
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y \
-            build-essential \
-            ca-certificates \
-            curl \
-            g++ \
-            iproute2 \
-            kmod \
-            libpopt-dev \
-            make \
-            pciutils \
-            pkg-config \
-            tar \
-            usbutils \
-            can-utils \
-            ethtool
-        install_optional_pkg "linux-headers-$(uname -r)"
-        if [ "$USE_DKMS" -eq 1 ]; then
-            install_optional_pkg dkms
+    if (( WITH_PCAN_DRIVER )); then
+        info "PEAK vendor driver: $DRIVER_MODE; kernel: $KERNEL_RELEASE; DKMS: $USE_DKMS"
+        info "Download: $PCAN_DRIVER_URL"
+        info "Keep source for maintenance in: $PEAK_SRC_PARENT"
+        warn 'The vendor installer replaces/blacklists the kernel PEAK drivers and may disconnect attached PEAK hardware. Close CAN applications first.'
+        if [[ $DRIVER_MODE == chardev ]]; then
+            warn 'chardev/PCAN-Basic mode does not work with CANoScope; use netdev for this application.'
         fi
-        ;;
-    dnf)
-        dnf install -y \
-            ca-certificates \
-            can-utils \
-            curl \
-            ethtool \
-            gcc \
-            gcc-c++ \
-            iproute \
-            kmod \
-            make \
-            pciutils \
-            pkgconf-pkg-config \
-            popt-devel \
-            tar \
-            usbutils \
-            xz
-        install_optional_pkg "kernel-devel-$(uname -r)"
-        install_optional_pkg kernel-headers
-        if [ "$USE_DKMS" -eq 1 ]; then
-            install_optional_pkg dkms
-        fi
-        ;;
-    pacman)
-        pacman -Sy --noconfirm --needed \
-            base-devel \
-            ca-certificates \
-            can-utils \
-            curl \
-            ethtool \
-            iproute2 \
-            kmod \
-            pciutils \
-            popt \
-            tar \
-            usbutils \
-            xz
-        install_optional_pkg linux-headers
-        if [ "$USE_DKMS" -eq 1 ]; then
-            install_optional_pkg dkms
-        fi
-        ;;
-    esac
-}
-
-print_peak_kernel_config()
-{
-    info "Checking kernel PEAK driver config..."
-    if [ -r "/boot/config-$(uname -r)" ]; then
-        grep '^CONFIG_CAN_PEAK' "/boot/config-$(uname -r)" || \
-            warn "No CONFIG_CAN_PEAK* entries found in /boot/config-$(uname -r)."
-    elif [ -r /proc/config.gz ] && command -v zgrep >/dev/null 2>&1; then
-        zgrep '^CONFIG_CAN_PEAK' /proc/config.gz || \
-            warn "No CONFIG_CAN_PEAK* entries found in /proc/config.gz."
     else
-        warn "Kernel config not readable; skipping CONFIG_CAN_PEAK* check."
+        info 'Enable installed kernel drivers: peak_usb, peak_pci, peak_pciefd.'
+        info 'No vendor driver download or kernel-header installation.'
     fi
+    info "Write /etc/modules-load.d/peak-can.conf: $PERSIST_MODULES"
 }
 
-load_socketcan_modules()
+peak_persist()
 {
-    info "Loading SocketCAN and PEAK kernel modules..."
-    local modules=(can can_raw can_dev peak_usb peak_pci peak_pciefd)
+    (( PERSIST_MODULES )) || return 0
+    if [[ -z $WORK_DIR ]]; then WORK_DIR=$(as_user mktemp -d /tmp/canoscope-peak.XXXXXXXX); fi
+    {
+        printf '# PEAK modules configured by CANoScope install.sh\n'
+        printf '%s\n' "$@"
+    } > "$WORK_DIR/peak-can.conf"
+    as_root install -Dm644 "$WORK_DIR/peak-can.conf" /etc/modules-load.d/peak-can.conf
+}
+
+peak_kernel_driver()
+{
+    STAGE='PEAK kernel driver setup'
+    local module
     local loaded=()
-    local err_file
-
-    err_file=$(mktemp)
-
-    for mod in "${modules[@]}"; do
-        if modprobe "$mod" 2>"$err_file"; then
-            info "  Loaded or available: $mod"
-            loaded+=("$mod")
+    [[ ! -f /etc/modprobe.d/blacklist-peak.conf && ! -d /sys/module/pcan ]] || error 'The PEAK vendor driver is installed or loaded. Uninstall it and reboot before switching back to kernel PEAK drivers.'
+    as_root modprobe can
+    as_root modprobe can_raw
+    as_root modprobe can_dev
+    for module in peak_usb peak_pci peak_pciefd; do
+        if as_root modprobe "$module"; then
+            loaded+=("$module")
         else
-            warn "  Could not load $mod: $(tr '\n' ' ' < "$err_file")"
+            warn "Could not load $module; your kernel may not provide that driver."
         fi
-        : > "$err_file"
     done
-    rm -f "$err_file"
-
-    if [ "$PERSIST_MODULES" -eq 1 ] && [ "${#loaded[@]}" -gt 0 ]; then
-        local mods_file=/etc/modules-load.d/peak-can.conf
-        {
-            echo "# SocketCAN + PEAK-System modules for CANoScope"
-            printf '%s\n' "${loaded[@]}"
-        } > "$mods_file"
-        info "Created $mods_file"
-    elif [ "$PERSIST_MODULES" -eq 0 ]; then
-        info "Module persistence disabled."
-    else
-        warn "No modules loaded; not creating a modules-load file."
-    fi
+    (( ${#loaded[@]} )) || error 'No PEAK kernel driver could be loaded. Check your kernel modules or use --with-pcan-driver.'
+    peak_persist can can_raw can_dev "${loaded[@]}"
 }
 
-show_can_interfaces()
+peak_refresh_dkms()
 {
-    info "Current CAN interfaces:"
-    if ! command -v ip >/dev/null 2>&1; then
-        warn "ip command not found; install iproute2 and run: ip link show type can"
-        return
-    fi
-
-    local ifaces
-    ifaces=$(ip link show type can 2>/dev/null || true)
-    if [ -n "$ifaces" ]; then
-        printf '%s\n' "$ifaces"
-    else
-        warn "No CAN network interfaces are currently visible."
-        warn "Connect PEAK hardware, then check again with: ip link show type can"
-    fi
+    # The vendor's install target reuses an existing registration and source
+    # symlink. Refresh this exact version so an earlier chardev build cannot
+    # silently override the netdev mode selected on this run.
+    local config=$1 name version source_path registered
+    name=$(sed -n 's/^PACKAGE_NAME="\([^"]*\)"$/\1/p' "$config")
+    version=$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"$/\1/p' "$config")
+    [[ $name == peak-linux-driver && $version =~ ^[a-zA-Z0-9._+-]+$ ]] || error 'Unexpected PEAK DKMS package metadata.'
+    source_path=/usr/src/$name-$version
+    [[ ! -e $source_path || -L $source_path ]] || error "Existing DKMS source directory $source_path needs to be managed manually; refusing to overwrite it."
+    registered=$(dkms status -m "$name" -v "$version")
+    if [[ -n $registered ]]; then as_root dkms remove -m "$name" -v "$version" --all; fi
+    if [[ -L $source_path ]]; then as_root rm -- "$source_path"; fi
 }
 
-install_peak_driver_package()
+peak_vendor_driver()
 {
-    info "Downloading PEAK PCAN-Linux driver package..."
-    require_cmd curl
-    require_cmd make
-    require_cmd tar
-
-    if [ "$USE_DKMS" -eq 1 ]; then
-        require_cmd dkms
+    STAGE='PEAK vendor driver preparation'
+    local cmd archive member src_dir build_dir net_option target dst
+    for cmd in curl tar make gcc sha256sum depmod; do require_cmd "$cmd"; done
+    if (( USE_DKMS )); then require_cmd dkms; fi
+    [[ -f /lib/modules/$KERNEL_RELEASE/build/Makefile ]] || error "Headers for running kernel $KERNEL_RELEASE are missing. Install matching headers or reboot into the updated kernel, then retry."
+    WORK_DIR=$(as_user mktemp -d /tmp/canoscope-peak.XXXXXXXX)
+    archive=$WORK_DIR/peak-linux-driver.tar.gz
+    as_user curl --fail --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 30 "$PCAN_DRIVER_URL" -o "$archive"
+    if [[ -n $PCAN_DRIVER_SHA256 ]]; then
+        printf '%s  %s\n' "$PCAN_DRIVER_SHA256" "$archive" | sha256sum --check -
     fi
-
-    mkdir -p "$PEAK_SRC_PARENT"
-
-    local tmp
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-
-    local archive="$tmp/peak-linux-driver.tar.gz"
-
-    curl -fsSL "$PCAN_DRIVER_URL" -o "$archive"
-    tar -xzf "$archive" -C "$tmp"
-
-    local src_dir
-    src_dir=$(find "$tmp" -maxdepth 1 -type d -name 'peak-linux-driver-*' | head -n 1)
-    [ -n "$src_dir" ] || error "Downloaded archive did not contain peak-linux-driver-*."
-
-    local dst="$PEAK_SRC_PARENT/$(basename "$src_dir")"
-    if [ -d "$dst" ]; then
-        warn "$dst already exists; reusing it."
-    else
-        mv "$src_dir" "$dst"
+    # Validate member paths before extraction. Extract/build as the invoking user.
+    as_user tar -tzf "$archive" > "$WORK_DIR/archive-members"
+    while IFS= read -r member; do
+        case /$member/ in
+            *'/../'*|//* ) error 'Unsafe path in PEAK archive.' ;;
+        esac
+    done < "$WORK_DIR/archive-members"
+    as_user tar --extract --gzip --file "$archive" --directory "$WORK_DIR" --no-same-owner --no-same-permissions
+    local sources=("$WORK_DIR"/peak-linux-driver-*)
+    (( ${#sources[@]} == 1 )) && [[ -d ${sources[0]} ]] || error 'Archive must contain exactly one peak-linux-driver-* source directory.'
+    src_dir=${sources[0]}
+    [[ -f $src_dir/driver/Makefile ]] || error 'PEAK archive has no driver/Makefile.'
+    [[ $(basename -- "$src_dir") =~ ^peak-linux-driver-[a-zA-Z0-9._+-]+$ ]] || error 'Unexpected PEAK source directory name.'
+    net_option=NET=NETDEV_SUPPORT
+    build_dir=$src_dir/driver
+    if [[ $DRIVER_MODE == chardev ]]; then
+        net_option=NET=NO_NETDEV_SUPPORT
+        build_dir=$src_dir
     fi
-    rm -rf "$tmp"
-    trap - EXIT
-
-    info "Building PEAK PCAN-Linux package in $dst ($DRIVER_MODE mode)..."
-    local make_vars=()
-    case "$DRIVER_MODE" in
-    chardev)
-        make_vars+=(NET=NO_NETDEV_SUPPORT)
-        ;;
-    netdev)
-        make_vars+=(NET=NETDEV_SUPPORT)
-        ;;
-    esac
-    make -C "$dst" "${make_vars[@]}" clean all
-
-    if [ "$USE_DKMS" -eq 1 ]; then
-        info "Installing PEAK PCAN-Linux package with DKMS..."
-        make -C "$dst" "${make_vars[@]}" install_with_dkms
-    else
-        info "Installing PEAK PCAN-Linux package..."
-        make -C "$dst" "${make_vars[@]}" install
+    STAGE='PEAK vendor driver build'
+    # Keep clean and build sequential even when the caller uses parallel make.
+    as_user make -C "$build_dir" "$net_option" clean
+    as_user make -C "$build_dir" -j "$JOBS" "$net_option" all
+    [[ -f $src_dir/driver/pcan.ko ]] || error 'PEAK build did not produce driver/pcan.ko.'
+    if (( USE_DKMS )); then
+        grep -Fq "$net_option" "$src_dir/driver/dkms.conf" || error 'DKMS configuration does not preserve the requested driver mode.'
     fi
-
-    depmod -a || true
-    if modprobe pcan 2>/dev/null; then
-        info "Loaded proprietary pcan module."
-    else
-        warn "Could not load proprietary pcan module immediately. Reboot or inspect dmesg if hardware is connected."
+    # Preserve fresh sources for maintenance without overwriting existing trees.
+    dst=$PEAK_SRC_PARENT/$(basename -- "$src_dir")-$(date +%Y%m%d%H%M%S)-$$
+    as_root install -d -m755 "$PEAK_SRC_PARENT"
+    as_root cp -a --no-preserve=ownership -- "$src_dir" "$dst"
+    if [[ $DRIVER_MODE == netdev ]]; then build_dir=$dst/driver; else build_dir=$dst; fi
+    STAGE='PEAK vendor driver installation'
+    target=install
+    if (( USE_DKMS )); then
+        peak_refresh_dkms "$dst/driver/dkms.conf"
+        target=install_with_dkms
     fi
+    as_root make -C "$build_dir" "$net_option" "$target"
+    as_root depmod -a
+    # Replace our old peak_* list if kernel support was set up on an earlier run.
+    peak_persist can can_raw can_dev pcan
+    if ! as_root modprobe pcan; then
+        error "PEAK files were installed, but pcan could not load. Check dmesg, Secure Boot signing, and kernel compatibility; a reboot may be needed. Sources: $dst"
+    fi
+    info "PEAK source/build retained at $dst"
+    info "Vendor removal: sudo make -C $build_dir uninstall"
+    if (( ! USE_DKMS )); then info 'Re-run vendor installation after changing kernels, or use --dkms.'; fi
 }
 
-detect_pkg_mgr
-install_packages
-print_peak_kernel_config
-load_socketcan_modules
-
-if [ "$WITH_PCAN_DRIVER" -eq 1 ]; then
-    warn "Building PEAK's proprietary PCAN-Linux package can replace/blacklist mainline peak_* behavior."
-    warn "CANoScope uses SocketCAN; prefer the in-kernel peak_* modules unless you specifically need PCAN-Basic/chardev or PEAK's netdev package."
-    install_peak_driver_package
-fi
-
-show_can_interfaces
-
-info ""
-info "PEAK/PCAN setup finished."
-info "For CANoScope, connect using the SocketCAN interface shown by:"
-info "  ip link show type can"
-info "Then select that interface in CANoScope, for example can0 at 500000 bps."
+peak_install()
+{
+    require_cmd modprobe
+    require_cmd ip
+    if (( WITH_PCAN_DRIVER )); then peak_vendor_driver; else peak_kernel_driver; fi
+    info 'PEAK support setup finished. CANoScope was not rebuilt or reinstalled.'
+    info 'Available CAN interfaces (connect hardware if the list is empty):'
+    ip link show type can
+    info 'Select the hardware interface, for example can0, in CANoScope.'
+}

@@ -240,7 +240,7 @@ v1.1.0 — Taksys customer release</h2>
 <li>New <b>Trace</b> menu — <code>Start</code>, <code>Stop</code>, and <code>Save as CSV…</code>. Frames are captured in memory while recording and exported on demand; the capture is retained after disconnect so it can still be saved.</li>
 <li><b>CAN FD transmit</b>: when CAN FD is enabled, a transmit row's DLC can grow to <b>64 bytes</b> and the data-byte fields are added/removed dynamically with the DLC, wrapping to stay inside the window.</li>
 <li><b>Taksys branding</b> — logo and copyright in the About dialog, company logo and name in the footer, and an application/window icon.</li>
-<li><b>One-command install</b> — <code>sudo make install</code> installs dependencies, compiles, and registers the app (binary, icon, and <code>.desktop</code> launcher) on the system.</li>
+<li><b>One-command install</b> — <code>./install.sh</code> installs dependencies, compiles, and registers the app (binary, icon, and <code>.desktop</code> launcher) on the system.</li>
 <li>Bug fixes carried forward: the connect dialog stays reachable after a connect/disconnect cycle, and closing the window while connected exits cleanly (no hang/crash).</li>
 </ul>
 <hr  />
@@ -281,10 +281,10 @@ Project Structure</h1>
 <div class="line">├── debian/                    Debian/Ubuntu packaging (control, rules, …)</div>
 <div class="line">├── .github/workflows/         CI/CD: build/test, docs, .deb + PPA release</div>
 <div class="line">├── Doxyfile                   Doxygen configuration (output → ./docs)</div>
+<div class="line">├── install.sh                 Dependency, build, application and optional driver installer</div>
 <div class="line">├── tests/</div>
 <div class="line">│   └── test_bit_analysis.c    Synthetic Bit Analysis / DBC regression tests</div>
 <div class="line">└── scripts/</div>
-<div class="line">    ├── install_dependencies.sh  Dependency installer (Debian/Ubuntu/Arch/Fedora)</div>
 <div class="line">    ├── install_peak_deps.sh     PEAK/PCAN SocketCAN dependency helper</div>
 <div class="line">    ├── test_without_pcan.py     Local vcan smoke-test helper</div>
 <div class="line">    └── test_dbc.py              DBC-encoded SocketCAN traffic generator</div>
@@ -344,7 +344,7 @@ Dependencies</h2>
 <tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><code>can-utils</code>   </td><td class="markdownTableBodyNone"><code>cansend</code>, <code>candump</code> for testing (optional)    </td></tr>
 <tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>linux-headers</code>   </td><td class="markdownTableBodyNone">SocketCAN header files (<code>linux/can.h</code>)   </td></tr>
+<td class="markdownTableBodyNone">Matching kernel headers   </td><td class="markdownTableBodyNone">Only required when building the optional PEAK vendor driver   </td></tr>
 </table>
 <h2><a class="anchor" id="autotoc_md28"></a>
 Kernel modules</h2>
@@ -356,27 +356,29 @@ Kernel modules</h2>
 <h1><a class="anchor" id="autotoc_md30"></a>
 Install (recommended)</h1>
 <p>A single command installs the build/runtime dependencies, compiles the application, and installs it as a desktop app (launcher + Taksys icon in the application menu):</p>
-<div class="fragment"><div class="line">sudo make install</div>
+<div class="fragment"><div class="line">./install.sh</div>
 </div><!-- fragment --><p>This performs, in order:</p>
 <ol type="1">
-<li><b>Dependencies</b> – <code>scripts/install_dependencies.sh</code> (auto-detects apt / dnf / pacman).</li>
+<li><b>Dependencies</b> – <code>install.sh</code> detects Debian/Ubuntu, Fedora, or Arch and uses apt / dnf / pacman.</li>
 <li><b>Compile</b> – optimised release build.</li>
 <li><b>Install</b> – binary to <code>/usr/local/bin/canoscope</code>, the Taksys logo to <code>/usr/local/share/canoscope/</code>, an icon to the hicolor theme, and a <code>canoscope.desktop</code> launcher to <code>/usr/local/share/applications/</code>.</li>
 </ol>
 <p>After installation, launch <b>CANoScope</b> from your application menu or run <code>canoscope</code> from a terminal.</p>
+<p>The installer shows a summary and confirmation; use <code>--yes</code> for automation. It builds as the invoking user and uses sudo for system changes. It creates <code>vcan0</code> for the current boot; use <code>--no-vcan</code> to skip this. Arch package installation includes a full <code>pacman -Syu</code> upgrade.</p>
+<p>Add PEAK support later with <code>./install.sh --driver peak</code>, without rebuilding CANoScope. To explicitly build PEAK's vendor driver in SocketCAN/netdev mode, add <code>--with-pcan-driver</code>; add <code>--dkms</code> for kernel-update rebuilds. Vendor installation replaces/blacklists the kernel PEAK drivers. See the repository README for full installer options.</p>
 <table class="markdownTable">
 <tr class="markdownTableHead">
 <th class="markdownTableHeadNone">Command   </th><th class="markdownTableHeadNone">Action    </th></tr>
 <tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>sudo make install</code>   </td><td class="markdownTableBodyNone">Dependencies + compile + system install + desktop entry    </td></tr>
+<td class="markdownTableBodyNone"><code>./install.sh</code>   </td><td class="markdownTableBodyNone">Dependencies + compile + system install + desktop entry + temporary vcan0    </td></tr>
 <tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>sudo make install-deps</code>   </td><td class="markdownTableBodyNone">Only install build/runtime dependencies    </td></tr>
+<td class="markdownTableBodyNone"><code>./install.sh --deps-only</code>   </td><td class="markdownTableBodyNone">Only install build/runtime dependencies    </td></tr>
 <tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><code>sudo make uninstall</code>   </td><td class="markdownTableBodyNone">Remove the installed application    </td></tr>
 <tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"><code>make</code>   </td><td class="markdownTableBodyNone">Build into <code>./build/canoscope</code> without installing   </td></tr>
 </table>
-<p>Override the install location with <code>PREFIX=</code> / <code>DESTDIR=</code>, e.g. <code>sudo make install PREFIX=/usr</code>.</p>
+<p>Override the install location with <code>./install.sh --prefix /opt/canoscope</code>. Developers can still use <code>make install</code> / <code>make install-files</code> with <code>PREFIX=</code> and <code>DESTDIR=</code> for file installation without dependency or kernel setup.</p>
 <h2><a class="anchor" id="autotoc_md31"></a>
 Install from a &lt;tt&gt;.deb&lt;/tt&gt; package</h2>
 <p>A Debian/Ubuntu package can be built from the bundled <code>debian/</code> packaging and installed with <code>apt</code> (which resolves the GTK runtime dependencies):</p>
@@ -400,7 +402,7 @@ Install from the Ubuntu PPA</h2>
 Build &amp; Run (from source)</h1>
 <h2><a class="anchor" id="autotoc_md35"></a>
 1. Install dependencies</h2>
-<div class="fragment"><div class="line">sudo ./scripts/install_dependencies.sh</div>
+<div class="fragment"><div class="line">./install.sh --deps-only</div>
 </div><!-- fragment --><h2><a class="anchor" id="autotoc_md36"></a>
 2. Build</h2>
 <div class="fragment"><div class="line">make              # optimised release</div>
@@ -440,7 +442,7 @@ Virtual CAN Testing</h1>
 <h2><a class="anchor" id="autotoc_md43"></a>
 1. Install prerequisites</h2>
 <p>Recommended:</p>
-<div class="fragment"><div class="line">sudo ./scripts/install_dependencies.sh</div>
+<div class="fragment"><div class="line">./install.sh</div>
 </div><!-- fragment --><p>Manual Debian/Ubuntu install:</p>
 <div class="fragment"><div class="line">sudo apt update</div>
 <div class="line">sudo apt install -y build-essential pkg-config libgtk-3-dev can-utils iproute2 python3</div>

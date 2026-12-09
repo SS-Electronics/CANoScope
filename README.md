@@ -42,25 +42,90 @@ unknown payloads, and create or update a DBC database from observed messages.
 
 ## Quick Start
 
-Install build/runtime dependencies:
+From a source checkout, install dependencies, build a release version, and
+install CANoScope:
 
 ```bash
-sudo ./scripts/install_dependencies.sh
+./install.sh
 ```
 
-Build the application:
+The installer supports Debian/Ubuntu, Fedora, and Arch Linux. It shows a summary
+and asks for confirmation, builds as your regular user, and uses `sudo` for
+system changes. The default prefix is `/usr/local`; the application, desktop
+launcher, icon, logo, and demo DBC are installed together. On Arch, dependency
+installation runs `pacman -Syu`, including a system upgrade.
+
+It also creates or brings up `vcan0` for the current boot. It does not add a
+boot-time virtual interface or modify physical CAN interfaces. Use `--no-vcan`
+when virtual CAN is unavailable or not wanted. If virtual CAN setup fails after
+the application was copied, the installer reports failure; the installed files
+remain available and the error identifies the failed stage.
+
+Launch CANoScope from your application menu or run:
 
 ```bash
-make
+canoscope
 ```
 
-Run it:
+Useful installer options:
 
 ```bash
-./build/canoscope
+./install.sh --yes                           # no confirmation prompt
+./install.sh --prefix /opt/canoscope --jobs 4  # custom location / parallelism
+./install.sh --skip-deps --no-vcan            # existing dependencies, no CAN setup
+./install.sh --deps-only                     # development dependencies only
+./install.sh --help
 ```
 
-Create a virtual CAN interface for off-hardware testing:
+`--yes` does not bypass sudo authentication. Run the installer again after
+updating the source to rebuild and replace the application; user settings are
+preserved. Custom prefixes may need `PREFIX/bin` added to `PATH` and
+`PREFIX/share` added to `XDG_DATA_DIRS` for command/menu discovery. Prefixes may
+contain letters, numbers, spaces, `/`, `.`, `_`, `+`, and `-`.
+
+### Add PEAK hardware support later
+
+Driver-only commands do not rebuild or reinstall CANoScope and do not require
+hardware to be connected:
+
+```bash
+./install.sh --driver peak
+```
+
+This installs CAN tooling, loads available kernel PEAK SocketCAN drivers, and
+writes `/etc/modules-load.d/peak-can.conf`. Use `--no-persist` to skip that file.
+It does not download a vendor package or install kernel headers. Other brands
+can be added using their Linux SocketCAN drivers; `peak` is currently the only
+automated driver name in this installer.
+
+To explicitly download and build PEAK's vendor driver in SocketCAN/netdev mode:
+
+```bash
+./install.sh --driver peak --with-pcan-driver
+# Optional: register it for automatic rebuilds on kernel updates
+./install.sh --driver peak --with-pcan-driver --dkms
+```
+
+The vendor build requires headers matching the running kernel. It replaces and
+blacklists mainline PEAK drivers, so close CAN applications before installing.
+Module loading can require Secure Boot signing or a reboot; a load failure is
+reported instead of claiming successful activation. Without DKMS, reinstall the
+driver after kernel changes. See [PEAK's Linux driver documentation](https://www.peak-system.com/fileadmin/media/linux/index.php).
+
+Sources are downloaded over HTTPS, built as the invoking user, and retained in
+a new directory under `/usr/local/src`; the installer prints that directory and
+the vendor uninstall command. `PCAN_DRIVER_URL` can select a specific HTTPS
+release, `PCAN_DRIVER_SHA256` can verify a known checksum, and `PEAK_SRC_PARENT`
+can change the source destination. DKMS performs its own privileged rebuild
+during registration. `--driver-mode chardev` remains available for other
+PCAN-Basic applications, but that mode cannot be used by CANoScope.
+
+The existing `scripts/install_peak_deps.sh` command forwards to the same driver
+workflow. Removing CANoScope does not remove OS dependencies or hardware drivers.
+
+### Virtual CAN testing
+
+After a reboot, recreate the temporary test interface when needed:
 
 ```bash
 sudo modprobe can
@@ -825,11 +890,19 @@ back using GLib queues and idle callbacks.
 ```bash
 make
 make DEBUG=1
+./install.sh
+# For developers with dependencies already installed:
+make
 sudo make install
 sudo make uninstall
 ```
 
-`make` produces `build/canoscope`.
+`make` produces `build/canoscope`. `make install` only builds/copies application
+files and refreshes desktop caches; use `./install.sh` for the complete setup.
+For a custom prefix, pass the same `PREFIX=/path` to `make uninstall`.
+`make install-deps` forwards to `./install.sh --deps-only`. Package builders can
+continue to use `make install-files PREFIX=/usr DESTDIR=/staging/path` without
+package-manager calls, module loading, or desktop-cache updates.
 
 ### Virtual CAN Test Commands
 
@@ -849,9 +922,17 @@ python3 scripts/test_dbc.py --no-setup --rate 30 --duration 30
 ```bash
 make
 make test-bit-analysis
+python3 tests/test_install.py
 python3 scripts/test_dbc.py --no-setup --duration 1 --rate 20
 git diff --check
 ```
+
+Installer tests require `bubblewrap`, `python3`, `desktop-file-utils`, and the
+application build dependencies. They isolate filesystem changes and substitute
+package-manager, sudo, and kernel commands, while also performing a real
+application build, installation, and staged uninstall. They do not install host
+packages or load hardware drivers. Shell linting uses
+`shellcheck -x install.sh scripts/install_peak_deps.sh`.
 
 ### API Documentation
 
@@ -869,6 +950,7 @@ The generated documentation is written to `docs/index.html`.
 CANoScope/
 |-- main.c
 |-- Makefile
+|-- install.sh
 |-- inc/
 |   |-- app_state.h
 |   |-- bit_analysis.h
@@ -900,10 +982,11 @@ CANoScope/
 |   |-- demo.dbc
 |   `-- taksys_logo.png
 |-- scripts/
-|   |-- install_dependencies.sh
+|   |-- install_peak_deps.sh
 |   `-- test_dbc.py
 |-- tests/
-|   `-- test_bit_analysis.c
+|   |-- test_bit_analysis.c
+|   `-- test_install.py
 |-- debian/
 |-- docs/
 |-- Doxyfile
