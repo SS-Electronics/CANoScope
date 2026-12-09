@@ -2,8 +2,9 @@ name: Release & PPA
 
 # On a version tag (vX.Y.Z) or manual dispatch:
 #   * build a binary .deb and attach it to the GitHub Release;
-#   * build a signed source package per Ubuntu series and upload it to a
-#     Launchpad PPA (only when the required secrets are configured).
+#   * on an explicit manual PPA dispatch, build signed source packages and
+#     upload them to Launchpad (only when the required secrets are configured).
+# Release titles and notes live in .github/releases/<tag>.md.
 #
 # Required repository secrets for the PPA upload (all optional — the upload step
 # is skipped when PPA_GPG_PRIVATE_KEY is absent):
@@ -15,6 +16,11 @@ on:
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      publish_ppa:
+        description: Build source packages and upload to the configured Launchpad PPA
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,7 +28,7 @@ permissions:
 jobs:
   release-deb:
     name: Build .deb & attach to release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -42,10 +48,27 @@ jobs:
           lintian dist/canoscope_*_*.deb || true
           ls -l dist
 
+      - name: Read release title and notes
+        if: startsWith(github.ref, 'refs/tags/')
+        id: release_notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes=".github/releases/${GITHUB_REF_NAME}.md"
+          test -s "$notes"
+          title=$(head -n 1 "$notes")
+          [[ "$title" == '# '* ]]
+          printf 'title=%s\n' "${title#\# }" >> "$GITHUB_OUTPUT"
+          tail -n +3 "$notes" > "$RUNNER_TEMP/release-notes.md"
+
       - name: Upload .deb to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ steps.release_notes.outputs.title }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          draft: false
+          prerelease: false
           files: dist/*.deb
 
       - name: Upload .deb artifact
@@ -56,6 +79,7 @@ jobs:
 
   ppa-source:
     name: Source upload to Launchpad PPA
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_ppa
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
